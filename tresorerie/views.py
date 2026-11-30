@@ -201,6 +201,10 @@ class FournisseurViewSet(viewsets.ModelViewSet):
 CHAMPS_LIBRES = {"libelle", "tiers", "fournisseur", "reference", "notes", "piece_jointe", "etudiant", "date_echeance"}
 
 
+def _nom_utilisateur(u):
+    return (f"{getattr(u, 'prenoms', '') or ''} {getattr(u, 'noms', '') or ''}".strip() or getattr(u, "username", "")) if u else ""
+
+
 class OperationViewSet(viewsets.ModelViewSet):
     """Journal de trésorerie.
 
@@ -307,10 +311,50 @@ class OperationViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         op = self.get_object()
+        if op.type == Operation.DEPENSE:
+            return self._supprimer_depense(op, request)
         if op.statut in (Operation.EN_ATTENTE, Operation.REJETEE) and op.source == "manuel":
             op.delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
         raise ValidationError({"detail": "Une opération validée ou approuvée ne se supprime pas : utilisez « Annuler »."})
+
+    def _supprimer_depense(self, op, request):
+        """Suppression définitive d'une dépense, quel que soit son statut (même validée / payée).
+
+        Garde-fous : motif obligatoire, pas de dépense de salaire (gérée par la Paie), pas de dépense pointée
+        sur un relevé bancaire, pas de dépense validée dans une période de caisse clôturée.
+        La suppression est inscrite au journal (Système › Journaux) et le solde de la caisse est recalculé.
+        """
+        motif = str(request.data.get("motif") or request.query_params.get("motif") or "").strip()
+        if op.source == "paie":
+            raise ValidationError({"detail": "Dépense de salaire : supprimez-la depuis la Paie du personnel."})
+        if not motif:
+            raise ValidationError({"motif": ["Indiquez le motif de la suppression (il est conservé au journal)."]})
+        if op.rapprochement_id:
+            raise ValidationError({"detail": "Dépense pointée sur un relevé bancaire : annulez d'abord le rapprochement."})
+        if op.statut == Operation.VALIDEE:
+            try:
+                verifier_verrou(op.date, op.compte)
+            except OperationVerrouillee as e:
+                raise ValidationError({"detail": f"{e} Rouvrez la clôture de caisse pour supprimer cette dépense."})
+        trace = (f"Dépense {op.numero or op.pk} supprimée par {_nom_utilisateur(request.user)} — « {op.libelle} », "
+                 f"{f'{op.montant:,.0f}'.replace(',', ' ')} FCFA, {op.get_statut_display().lower()}, du {op.date:%d/%m/%Y}"
+                 f"{f', compte {op.compte.nom}' if op.compte_id else ''}. Motif : {motif}")
+        with transaction.atomic():
+            source_type, source_id = op.source_type, op.source_id
+            if op.piece_jointe:
+                op.piece_jointe.delete(save=False)
+            op.delete()
+            # Dépense de l'ancien module : supprimée aussi, sinon elle recréerait l'opération
+            if source_type == "depense" and source_id:
+                from depenses.models import Depense
+                Depense.objects.filter(pk=source_id).delete()
+            try:
+                from logs.models import Log
+                Log.objects.create(source="tresorerie", message=trace)
+            except Exception:  # noqa: BLE001 — le journal ne doit pas bloquer la suppression
+                pass
+        return Response({"detail": "Dépense supprimée.", "message": "Dépense supprimée : le solde de la caisse est recalculé."})
 
     # ---- circuit de validation
     @action(detail=True, methods=["post"])
