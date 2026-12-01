@@ -340,6 +340,42 @@ class ExemplaireViewSet(viewsets.ModelViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     # --- Scan d'une étiquette (QR) : fiche consultable par le personnel et les formateurs
+    @action(detail=False, methods=["get"], url_path="regroupe")
+    def regroupe(self, request):
+        """Vue simple : une ligne par article (mêmes filtres que la liste), avec les quantités par statut
+        et par emplacement, au lieu d'une ligne par exemplaire."""
+        from collections import OrderedDict
+        groupes = OrderedDict()
+        for e in self.get_queryset().order_by("article__categorie", "article__nom", "reference"):
+            a = e.article
+            g = groupes.get(a.id)
+            if g is None:
+                g = groupes[a.id] = {
+                    "article": a.id, "nom": a.nom, "categorie": a.categorie, "marque": a.marque, "modele": a.modele,
+                    "photo": request.build_absolute_uri(a.photo.url) if getattr(a, "photo", None) else None,
+                    "quantite": 0, "par_statut": {}, "emplacements": {}, "non_localises": 0, "attribues": 0,
+                    "pannes_ouvertes": 0, "valeur_actuelle": 0.0,
+                }
+            g["quantite"] += 1
+            g["par_statut"][e.statut] = g["par_statut"].get(e.statut, 0) + 1
+            if e.emplacement_id:
+                lieu = e.emplacement.nom
+                g["emplacements"][lieu] = g["emplacements"].get(lieu, 0) + 1
+            else:
+                g["non_localises"] += 1
+            if e.attributaire_object_id:
+                g["attribues"] += 1
+            g["pannes_ouvertes"] += getattr(e, "nb_pannes_ouvertes", 0) or 0
+            try:
+                g["valeur_actuelle"] += float(e.valeur_actuelle())
+            except Exception:  # noqa: BLE001
+                pass
+        resultat = []
+        for g in groupes.values():
+            g["emplacements"] = [{"nom": k, "nombre": v} for k, v in sorted(g["emplacements"].items(), key=lambda x: -x[1])]
+            resultat.append(g)
+        return Response({"count": len(resultat), "exemplaires": sum(g["quantite"] for g in resultat), "results": resultat})
+
     @action(detail=False, methods=["get"], url_path="scan")
     def scan(self, request):
         code = (request.query_params.get("code") or "").strip()
