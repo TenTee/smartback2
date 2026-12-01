@@ -329,15 +329,46 @@ class ExemplaireViewSet(viewsets.ModelViewSet):
         if ex.emplacement_id != getattr(ancien, "id", None):
             _mvt(ex, "transfert", self.request.user, "Changement d'emplacement (fiche)", source=ancien, destination=ex.emplacement)
 
+    def _supprimer(self, exemplaires, motif):
+        """Suppression définitive (historique, pannes et constats compris), inscrite au journal."""
+        if not motif:
+            raise ValidationError({"motif": ["Indiquez le motif de la suppression (il est conservé au journal)."]})
+        if droit_logistique(self.request.user) != "ecriture":
+            raise ValidationError({"detail": "Votre rôle ne permet pas de supprimer du matériel."})
+        u = self.request.user
+        qui = f"{getattr(u, 'prenoms', '') or ''} {getattr(u, 'noms', '') or ''}".strip() or u.username
+        articles = set()
+        refs = []
+        with transaction.atomic():
+            for ex in exemplaires:
+                articles.add(ex.article)
+                refs.append(f"{ex.reference} ({ex.article.nom})")
+                ex.delete()
+            for a in articles:
+                a.quantite_totale = a.exemplaires.count()
+                a.save(update_fields=["quantite_totale"])
+            try:
+                from logs.models import Log
+                Log.objects.create(source="inventaire", message=f"{len(refs)} équipement(s) supprimé(s) par {qui} : "
+                                   f"{', '.join(refs[:50])}{' …' if len(refs) > 50 else ''}. Motif : {motif}")
+            except Exception:  # noqa: BLE001
+                pass
+        return len(refs)
+
     def destroy(self, request, *args, **kwargs):
         ex = self.get_object()
-        if ex.mouvements.exclude(type_mouvement="entree").exists() or ex.interventions.exists():
-            raise ValidationError({"detail": "Ce matériel a un historique : réformez-le au lieu de le supprimer."})
-        article = ex.article
-        ex.delete()
-        article.quantite_totale = article.exemplaires.count()
-        article.save(update_fields=["quantite_totale"])
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        motif = str(request.data.get("motif") or request.query_params.get("motif") or "").strip()
+        self._supprimer([ex], motif)
+        return Response({"detail": "Équipement supprimé.", "message": f"Équipement {ex.reference} supprimé."})
+
+    @action(detail=False, methods=["post"], url_path="supprimer-lot")
+    def supprimer_lot(self, request):
+        ids = [int(i) for i in (request.data.get("ids") or []) if str(i).isdigit()]
+        if not ids:
+            raise ValidationError({"detail": "Aucun équipement sélectionné."})
+        motif = str(request.data.get("motif") or "").strip()
+        n = self._supprimer(list(Exemplaire.objects.select_related("article").filter(pk__in=ids)), motif)
+        return Response({"supprimes": n, "message": f"{n} équipement(s) supprimé(s)."})
 
     # --- Scan d'une étiquette (QR) : fiche consultable par le personnel et les formateurs
     @action(detail=False, methods=["get"], url_path="regroupe")
